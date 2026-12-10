@@ -205,8 +205,6 @@ footer ul{margin:6px 0 0;padding-left:18px}
   <div class="wrap">
     <div class="f"><label>Fecha de recolección</label>
       <div class="range"><input type="date" id="recFrom"><span>a</span><input type="date" id="recTo"></div></div>
-    <div class="f"><label>Fecha cambio de estado</label>
-      <div class="range"><input type="date" id="camFrom"><span>a</span><input type="date" id="camTo"></div></div>
     <div class="f"><label>Estado</label><div class="ms" id="msEstado"></div></div>
     <div class="f"><label>Mensajero</label><div class="ms" id="msMensajero"></div></div>
     <div class="f"><label>Legalización</label><div class="ms" id="msLegal"></div></div>
@@ -311,8 +309,9 @@ footer ul{margin:6px 0 0;padding-left:18px}
     <b>Reglas de cálculo</b>
     <ul>
       <li><b>Registros operativos</b>: cada fila de la pestaña INFO. <b>Guías únicas</b>: número de guías distintas.</li>
-      <li><b>No entregados</b>: registros sin estado (vacío o #N/A): servicios relacionados en planillas pero no entregados.</li>
+      <li><b>No entregados</b>: registros sin estado (vacío o #N/A), servicios relacionados en planillas pero no entregados, y estado "No entregados en la recolección". Las filas totalmente vacías (solo fórmulas en #N/A) no se cuentan.</li>
       <li><b>Pendientes</b>: registros con estado distinto de Finalizado (Asignado, Aceptado, Llegada, No asignado, etc.).</li>
+      <li><b>Legalizados</b>: LEGALIZACION = SI y novedad de gestión SIN NOVEDAD. <b>Devoluciones</b>: LEGALIZACION = SI y servicio cerrado con novedad. <b>Pendientes de legalización</b>: finalizados sin legalización.</li>
       <li><b>Sin mensajero</b>: registros con mensajero vacío, 0 o #N/A; el valor 0 no se cuenta como mensajero.</li>
       <li><b>% Finalización</b> = finalizados ÷ registros operativos. <b>% Legalización</b> = (legalizados + devoluciones) ÷ (legalizados + devoluciones + finalizados pendientes por legalizar).</li>
     </ul>
@@ -461,19 +460,23 @@ function buildRows(matrix){
   for(const [h,k] of Object.entries(OPTIONAL)){ const j = head.indexOf(h); if(j>=0) idx[k]=j; }
   const missing = Object.entries(FIELDS).filter(([h,k]) => idx[k]==null).map(([h])=>h);
   if(missing.length) throw new Error('Faltan columnas en la fuente: ' + missing.join(', '));
-  const body = matrix.slice(hi+1).filter(r => r && r.some(c => c!=null && String(c).trim()!==''));
+  // Solo filas con datos reales: se ignoran filas vacías que solo tienen fórmulas en #N/A
+  const body = matrix.slice(hi+1).filter(r => r && r.some(c => !isNull(c)));
   const D = resolveDates(body, idx);
   return body.map((r,i) => {
     const g = r[idx.GUIA]; let guia = isNull(g) ? '' : String(g).trim().replace(/\.0+$/,''); if(/^\d{1,3}([.,]\d{3})+$/.test(guia)) guia = guia.replace(/[.,]/g,'');
     const est = r[idx.ESTADO]; const estado = isNull(est) ? 'Sin estado' : String(est).trim();
     const ne = norm(estado);
-    const grupo = estado==='Sin estado' ? 'No entregado' : (ne.startsWith('FINALIZ') ? 'Finalizado' : 'Pendiente');
-    const lg = norm(r[idx.LEGAL]);
-    const legal = (lg==='SI'||lg==='LEGALIZADO'||lg==='LEGALIZADA') ? 'Legalizado' : (lg.includes('DEVOL') ? 'Devolución' : 'Sin legalización');
+    const grupo = (estado==='Sin estado' || ne.startsWith('NO ENTREGAD')) ? 'No entregado' : (ne.startsWith('FINALIZ') ? 'Finalizado' : 'Pendiente');
     const mv = r[idx.MENS]; const ms = isNull(mv) ? '' : String(mv).trim();
     const mensajero = (!ms || /^0+(\.0+)?$/.test(ms)) ? null : ms;
     const nv = idx.NOV!=null ? r[idx.NOV] : null;
     const novedad = isNull(nv) ? 'Sin registro' : (norm(nv)==='SIN NOVEDAD' ? 'Sin novedad' : String(nv).trim().toUpperCase());
+    // Legalización: SI + servicio cerrado con novedad = Devolución; SI sin novedad = Legalizado
+    const lg = norm(r[idx.LEGAL]);
+    const conNov = novedad!=='Sin novedad' && novedad!=='Sin registro';
+    const legal = lg.includes('DEVOL') ? 'Devolución'
+      : (lg==='SI'||lg==='LEGALIZADO'||lg==='LEGALIZADA') ? (conNov ? 'Devolución' : 'Legalizado') : 'Sin legalización';
     return {i, guia, rawGuia: g, fRec: D[i].fRec, rawRec: r[idx.fRec], estado, grupo,
             fCam: D[i].fCam, legal, fLeg: D[i].fLeg, mensajero, novedad};
   });
@@ -614,8 +617,8 @@ const msMens   = new MultiSelect($('msMensajero'), {search:true, onChange: rende
 const msLegal  = new MultiSelect($('msLegal'), {onChange: render});
 const msNov    = new MultiSelect($('msNov'), {search:true, onChange: render});
 let HAS_NOV = false;
-['recFrom','recTo','camFrom','camTo'].forEach(id => $(id).addEventListener('change', render));
-$('btnClear').onclick = () => { ['recFrom','recTo','camFrom','camTo'].forEach(id => $(id).value=''); msEstado.reset(); msMens.reset(); msLegal.reset(); msNov.reset(); render(); };
+['recFrom','recTo'].forEach(id => $(id).addEventListener('change', render));
+$('btnClear').onclick = () => { ['recFrom','recTo'].forEach(id => $(id).value=''); msEstado.reset(); msMens.reset(); msLegal.reset(); msNov.reset(); render(); };
 
 function countBy(arr, fn){ const m=new Map(); for(const r of arr){ const k=fn(r); m.set(k,(m.get(k)||0)+1); } return m; }
 
@@ -633,18 +636,16 @@ function ingest(rows){
   msNov.setOptions([...nvc.keys()].sort((a,b) => (a!=='Sin novedad') - (b!=='Sin novedad') || (a==='Sin registro') - (b==='Sin registro') || nvc.get(b)-nvc.get(a)).map(v => ({v, n: nvc.get(v)})));
   $('msNov').closest('.f').style.display = HAS_NOV ? '' : 'none';
   ['cNov','cNovT'].forEach(id => $(id).closest('.card').style.display = HAS_NOV ? '' : 'none');
-  const recs = DATA.map(r=>r.fRec).filter(Boolean).sort(), cams = DATA.map(r=>r.fCam).filter(Boolean).sort();
+  const recs = DATA.map(r=>r.fRec).filter(Boolean).sort();
   if(recs.length){ $('recFrom').min=$('recTo').min=recs[0]; $('recFrom').max=$('recTo').max=recs[recs.length-1]; }
-  if(cams.length){ $('camFrom').min=$('camTo').min=cams[0]; $('camFrom').max=$('camTo').max=cams[cams.length-1]; }
   renderQuality();
   render();
 }
 
 function applyFilters(){
-  const rf=$('recFrom').value, rt=$('recTo').value, cf=$('camFrom').value, ct=$('camTo').value;
+  const rf=$('recFrom').value, rt=$('recTo').value;
   return DATA.filter(r =>
     (!rf || (r.fRec && r.fRec>=rf)) && (!rt || (r.fRec && r.fRec<=rt)) &&
-    (!cf || (r.fCam && r.fCam>=cf)) && (!ct || (r.fCam && r.fCam<=ct)) &&
     msEstado.has(r.estado==='Sin estado' ? 'Sin estado (No entregado)' : r.estado) &&
     msMens.has(r.mensajero || SIN_MENS) && msLegal.has(r.legal) && msNov.has(r.novedad));
 }
@@ -711,7 +712,7 @@ function legalStats(rows){
 function render(){
   FILTERED = applyFilters();
   const F = FILTERED, total = F.length;
-  const filtersOn = [$('recFrom').value,$('recTo').value,$('camFrom').value,$('camTo').value].some(Boolean) || msEstado.active || msMens.active || msLegal.active || msNov.active;
+  const filtersOn = [$('recFrom').value,$('recTo').value].some(Boolean) || msEstado.active || msMens.active || msLegal.active || msNov.active;
   $('fCount').textContent = DATA.length ? (filtersOn ? `Mostrando ${fmt(total)} de ${fmt(DATA.length)} registros` : `${fmt(DATA.length)} registros`) : '';
 
   const guias = countBy(F.filter(r=>r.guia), r=>r.guia);
@@ -730,7 +731,7 @@ function render(){
     kpi('Guías únicas', fmt(uniq), `${fmt(repG.length)} guías en dos o más rutas`, 'ink') +
     kpi('Servicios finalizados', fmt(fin), fpct(pct(fin,total)) + ' del total', 'good') +
     kpi('Servicios pendientes', fmt(pen), fpct(pct(pen,total)) + ' del total', 'warn') +
-    kpi('No entregados', fmt(noe), 'Registros sin estado', 'crit') +
+    kpi('No entregados', fmt(noe), 'Sin estado o no entregados en recolección', 'crit') +
     kpi('Sin mensajero', fmt(sinM.length), `${fmt(sinM0)} sin asignar · ${fmt(sinM.length-sinM0)} no entregados`, 'orange') +
     kpi('% Finalización', fpct(pct(fin,total)), 'Finalizados ÷ registros', 'good', pct(fin,total)) +
     kpi('% Legalización', fpct(L.pct), 'Legalizados + devoluciones', 'blue', L.pct);
@@ -738,7 +739,7 @@ function render(){
   /* Distribución por estado */
   const est = countBy(F, r=>r.estado);
   const estK = [...est.keys()].sort((a,b)=>est.get(b)-est.get(a));
-  const grpOf = e => e==='Sin estado' ? 'No entregado' : (norm(e).startsWith('FINALIZ') ? 'Finalizado' : 'Pendiente');
+  const grpOf = e => (e==='Sin estado' || norm(e).startsWith('NO ENTREGAD')) ? 'No entregado' : (norm(e).startsWith('FINALIZ') ? 'Finalizado' : 'Pendiente');
   drawChart('cEstado', {type:'bar', data:{labels: estK.map(e=>e==='Sin estado'?'Sin estado (No entregado)':e),
       datasets:[barDs('Registros', estK.map(e=>est.get(e)), estK.map(e=>GROUP_COLOR[grpOf(e)]))]},
       options: barOpts({horizontal:true, format:(v)=>`${fmt(v)} · ${fpct(pct(v,total))}`, padEnd:90})}, total>0);
@@ -835,8 +836,8 @@ $('mensSearch').oninput = drawMensTable;
 function renderLegal(F, L){
   const base = L.leg+L.dev+L.pend;
   $('kpiLegal').innerHTML =
-    kpi('Legalizados', fmt(L.leg), fpct(pct(L.leg,base)) + ' de lo legalizable', 'blue') +
-    kpi('Devoluciones', fmt(L.dev), fpct(pct(L.dev,base)) + ' de lo legalizable', 'orange') +
+    kpi('Legalizados', fmt(L.leg), 'Entregas sin novedad · ' + fpct(pct(L.leg,base)), 'blue') +
+    kpi('Devoluciones', fmt(L.dev), 'Cerrados con novedad y legalizados · ' + fpct(pct(L.dev,base)), 'orange') +
     kpi('Pendientes de legalización', fmt(L.pend), 'Finalizados sin legalizar', 'warn') +
     kpi('% Legalización', fpct(L.pct), `${fmt(L.leg+L.dev)} de ${fmt(base)}`, 'blue', L.pct);
   drawChart('cLeg', {type:'bar', data:{labels:['Legalizados','Devoluciones','Pendientes de legalización'],
